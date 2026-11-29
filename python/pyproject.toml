@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mredis-local"
+version = "1.0.0"
+description = "Direct local FILE/SHM Python binding for libmredis"
+requires-python = ">=3.8"
+readme = "README.rst"
+
+[tool.setuptools]
+packages = ["mredis"]

@@ -1,0 +1,10 @@
+*.o
+*.d
+*.a
+*.so
+*.so.*
+*.jar
+/build/
+/mredismgr
+/mredis_resp_server
+__pycache__/

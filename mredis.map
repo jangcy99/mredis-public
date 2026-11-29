@@ -1,0 +1,33 @@
+MREDIS_1.0 {
+    global:
+        mredisOpenLocal;
+        mredis_open;
+        mredis_create;
+        mredis_close;
+        mredis_sync;
+        mredis_resync_mapping;
+        mredis_set_debug_level;
+        mredisCommand;
+        mredisCommandArgv;
+        mredisvCommand;
+        cmd_dispatch;
+        reply_free;
+        mredisReplyType;
+        mredisReplyInteger;
+        mredisReplyDouble;
+        mredisReplyData;
+        mredisReplyCount;
+        mredisReplyElement;
+        mredisSubscribexStart;
+        mredisSubscribexClient;
+        mredisSubscribexClose;
+        mredisSubscribexShutdown;
+        netsub_event_fd;
+        netsub_active;
+        netsub_drain_event;
+        netsub_take;
+        netsub_frame_data;
+        netsub_frame_size;
+        netsub_finish;
+    local: *;
+};
