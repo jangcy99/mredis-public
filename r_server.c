@@ -17,7 +17,6 @@
  *   redis-cli -p 6379 BRANGEBYSCORE mykey 0 10
  */
 
-#include "journal.h"
 #include <stdio.h>
 #include <stdatomic.h>
 #include <ctype.h>
@@ -1060,15 +1059,11 @@ static s_replyObject *dispatch(MRedisHandle *h, string_t **args, uint32_t argc, 
     if (argc == 0 || !args[0] || !args[0]->ptr) return reply_error(h, SHM_ERR_ARGC, "empty command");
 
     const string_t *name = args[0];
-    if (h->journaled && journal_protected(name)) return cmd_dispatch(h, args, argc);
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return reply_error(h, SHM_ERR_CORRUPT, "journal recovery failed");
     if (resp_word(name, "buckets")) return bucket_lines(h, cmd_dispatch(h, args, argc));
     if (resp_word(name, "info")) return resp_info(h, args, argc);
     int handled;
     s_replyObject *compat = resp_compat(h, state, args, argc, &handled);
     if (handled) return compat;
-    journal_leave(&admission);
     if (resp_word(name, "ping")) return cmd_ping_pong(h, args, argc);
     if (resp_word(name, "echo")) return cmd_echo(h, args, argc);
 

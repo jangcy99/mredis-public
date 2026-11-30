@@ -1,4 +1,3 @@
-#include "journal.h"
 #include "latest_record.h"
 #include "pubsub_bus.h"
 #include <stdatomic.h>
@@ -116,8 +115,6 @@ static int locate(MRedisHandle *h, const void *channel, uint32_t length, uint32_
 
 static int configure(MRedisHandle *h, const void *channel, uint32_t length, const LatestOptions *options, int writing, LatestInfo *out)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return -1;
     if (!options || (options->length_set && options->record_length > LATEST_PAYLOAD)) return -1;
     if (writing && (!options->payload || options->payload->len > LATEST_PAYLOAD)) return -1;
     if (options->key && options->key->len > 256u) return -1;
@@ -221,8 +218,6 @@ int latest_write(MRedisHandle *h, const void *channel, uint32_t length, const La
 }
 int latest_read(MRedisHandle *h, const void *channel, uint32_t length, LatestInfo *out, unsigned char **key, unsigned char **payload)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return -1;
     if (key) *key = NULL;
     if (payload) *payload = NULL;
     uint32_t bucket;
@@ -257,7 +252,5 @@ int latest_read(MRedisHandle *h, const void *channel, uint32_t length, LatestInf
 }
 int latest_info(MRedisHandle *h, const void *channel, uint32_t length, LatestInfo *out)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return -1;
     return latest_read(h, channel, length, out, NULL, NULL);
 }

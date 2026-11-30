@@ -1,7 +1,6 @@
 /*
  * cmd_hash.c  -  Hash Map (offset-safe for FILE mmap remap)
  */
-#include "journal.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -1043,8 +1042,6 @@ memory_error:
  * are counted once. Already converted fields are skipped on retry. */
 int hash_fields_migrate(MRedisHandle *h, uint64_t *converted)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return SHM_ERR_CORRUPT;
     if (!h || !converted) return SHM_ERR_INVAL;
     *converted = 0;
     int rc = hash_field_dict_init(h);

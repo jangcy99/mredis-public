@@ -10,8 +10,6 @@
  * mremap/posix_fallocate 사용을 위해 _GNU_SOURCE 를 정의한다(파일 헤더
  * 최상단, 다른 include 이전이어야 함).
  */
-#include "journal.h"
-#include "journal_view.h"
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -653,13 +651,6 @@ static int maybe_grow_file_backend(MRedisHandle *h, int force)
     pthread_mutex_unlock(&h->map_lock);
     return rc;
 }
-/* Protected commands allocate in an isolated view. Apply the configured FILE
- * growth policy once outside that view after a successful commit. */
-void mredis_check_file_growth(MRedisHandle *h)
-{
-    if (h->backend == MREDIS_BACKEND_FILE) maybe_grow_file_backend(h, 0);
-}
-
 /**
  * @brief Robust Mutex 복구 및 힙 상태 사후 감사(Audit)
  * @param h MRedis 엔진 핸들
@@ -740,8 +731,6 @@ int mredis_recover_and_audit(MRedisHandle *h, int mutex_rc)
  */
 int mredis_heap_validate_integrity(MRedisHandle *h)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return SHM_ERR_CORRUPT;
     if (!h) return SHM_ERR_INVAL;
     const int max_try = (h->backend == MREDIS_BACKEND_FILE) ? 8 : 1;
     int locked = 0;
@@ -910,8 +899,6 @@ uint64_t heap_alloc(MRedisHandle *h, uint64_t size)
             if (rc == SHM_ERR_CORRUPT) mredis_lock_failure();
             return OFFSET_NULL;
         }
-        if (rc == SHM_ERR_NOMEM && h->fd == -1 && size > h->journal_requested) h->journal_requested = size;
-        if (rc == SHM_OK && h->fd == -1) h->journal_allocated = 1;
         if (rc == SHM_OK) HEAP_FAULT("allocation_commit");
         uint64_t return_mapped = atomic_load_explicit(&h->size, memory_order_acquire);
         if (off != OFFSET_NULL && (off > return_mapped || size > return_mapped - off))
@@ -1033,12 +1020,6 @@ static int heap_init_region(MRedisHandle *h, uint64_t hs, uint64_t hsz)
 
 MRedisHandle *mredis_create(const char *name, uint64_t size, uint32_t hash_table_size, int backend)
 {
-    return mredis_create_format(name, size, hash_table_size, backend, MREDIS_FORMAT_VERSION);
-}
-
-MRedisHandle *mredis_create_format(const char *name, uint64_t size, uint32_t hash_table_size, int backend, unsigned version)
-{
-    if (version != MREDIS_FORMAT_VERSION && version != MREDIS_JOURNAL_VERSION) return NULL;
     if (!name || !name[0] || hash_table_size == 0) return NULL;
     if (backend != MREDIS_BACKEND_SHM && backend != MREDIS_BACKEND_FILE) return NULL;
     LOG_INFO("mredis_create: %s %lu MB hashcnt(0x%X) backend=%s", name, (unsigned long)(size >> 20), hash_table_size,
@@ -1188,15 +1169,6 @@ MRedisHandle *mredis_create_format(const char *name, uint64_t size, uint32_t has
         return NULL;
     }
     s = core_mredis_hdr(h);
-    s->version = version;
-    h->journaled = version == MREDIS_JOURNAL_VERSION;
-    if (h->journaled && journal_view_probe(h))
-    {
-        LOG_ERR("mredis_create: journal admission or private page copy unavailable");
-        mredis_close_nosync(h);
-        mredis_destroy(name, backend);
-        return NULL;
-    }
     s->initialized = 1;
 
     /* SHM(tmpfs)과 달리 실제 디스크 파일이므로, 크래시로 인한 초기
@@ -1219,12 +1191,6 @@ MRedisHandle *mredis_open(const char *name, int backend)
         LOG_ERR("mredis_open: %s", strerror(errno));
         return NULL;
     }
-    JOURNAL_GUARD(admission);
-    if (journal_enter_fd(fd, &admission, 0))
-    {
-        close(fd);
-        return NULL;
-    }
     struct stat st;
     if (fstat(fd, &st) < 0)
     {
@@ -1238,23 +1204,6 @@ MRedisHandle *mredis_open(const char *name, int backend)
         return NULL;
     }
     uint64_t size = (uint64_t)st.st_size;
-    uint32_t format;
-    if (pread(fd, &format, sizeof(format), offsetof(MRedisHeader, version)) != sizeof(format))
-    {
-        close(fd);
-        return NULL;
-    }
-    if (format == MREDIS_JOURNAL_VERSION)
-    {
-        uint64_t logical;
-        if (pread(fd, &logical, sizeof(logical), 0) != sizeof(logical) || logical > size ||
-            logical < sizeof(MRedisHeader) || logical % page_size())
-        {
-            close(fd);
-            return NULL;
-        }
-        size = logical;
-    }
     uint64_t reserve_size = 0;
     void *base = va_reserve_and_map(fd, &size, &reserve_size);
     if (base == MAP_FAILED)
@@ -1264,7 +1213,7 @@ MRedisHandle *mredis_open(const char *name, int backend)
     }
     MRedisHeader *opened = (MRedisHeader *)base;
     uint64_t hdr_size = atomic_load_explicit(&opened->mredis_size, memory_order_acquire);
-    if (opened->initialized != 1 || (opened->version != 6 && opened->version != MREDIS_FORMAT_VERSION && opened->version != MREDIS_JOURNAL_VERSION) ||
+    if (opened->initialized != 1 || (opened->version != 6 && opened->version != MREDIS_FORMAT_VERSION) ||
         opened->backend != (uint32_t)backend || opened->hash_table_size == 0 ||
         hdr_size < sizeof(MRedisHeader) || hdr_size > reserve_size)
     {
@@ -1283,7 +1232,7 @@ MRedisHandle *mredis_open(const char *name, int backend)
         return NULL;
     }
     /* 헤더에 기록된 mredis_size 가 파일보다 크면 (다른 프로세스가 grow) 확장 매핑 */
-    if (hdr_size > size)
+    if (hdr_size > (uint64_t)st.st_size)
     {
         if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < hdr_size)
         {
@@ -1316,7 +1265,7 @@ MRedisHandle *mredis_open(const char *name, int backend)
         }
         size = ext_size;
     }
-    if (opened->version >= MREDIS_FORMAT_VERSION &&
+    if (opened->version == MREDIS_FORMAT_VERSION &&
         (!opened->pad || opened->pad % _Alignof(HashFieldDictionary) || (uint64_t)opened->pad < exp_hs || (uint64_t)opened->pad > size || sizeof(HashFieldDictionary) > size - (uint64_t)opened->pad))
     {
         munmap(base, reserve_size);
@@ -1330,7 +1279,6 @@ MRedisHandle *mredis_open(const char *name, int backend)
         close(fd);
         return NULL;
     }
-    h->journaled = opened->version == MREDIS_JOURNAL_VERSION;
     h->base = base;
     h->fd = fd;
     h->size = size;
@@ -1423,8 +1371,6 @@ int mredis_sync(MRedisHandle *h, int async)
 
 void mredis_set_grow_policy(MRedisHandle *h, uint32_t threshold_pct, uint32_t step_pct)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return;
     if (!h) return;
     if (h->backend != MREDIS_BACKEND_FILE)
     {
@@ -1515,8 +1461,6 @@ static int mredis_grow_locked(MRedisHandle *h, uint64_t new_size)
 
 int mredis_grow(MRedisHandle *h, uint64_t new_size)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return SHM_ERR_CORRUPT;
     if (!h || h->backend != MREDIS_BACKEND_FILE) return SHM_ERR_INVAL;
     if (pthread_mutex_lock(&h->map_lock)) return SHM_ERR;
     int lock_status = heap_lock_mapped(h, 0);
@@ -1581,8 +1525,6 @@ int mredis_resync_mapping(MRedisHandle *h)
 
 int mredis_memory_stats(MRedisHandle *h, MRedisMemoryStats *stats)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return SHM_ERR_CORRUPT;
     if (!h || !stats) return SHM_ERR_INVAL;
     if (mredis_resync_mapping(h) != SHM_OK) return SHM_ERR;
     int lock_status = heap_lock(h);
@@ -1629,8 +1571,6 @@ done:
 
 void mredis_dump_stats(MRedisHandle *h)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return;
     if (!h) return;
     if (heap_lock(h) != SHM_OK) return;
     MRedisHeader *s = core_mredis_hdr(h);

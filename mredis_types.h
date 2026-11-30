@@ -398,10 +398,7 @@ typedef struct
     _Atomic uint32_t grow_threshold_pct; /* 파일 백엔드 전용: 힙 사용률(%)이 이 값 이상이면 자동 확장 (기본 80) */
     _Atomic uint32_t grow_step_pct;      /* 파일 백엔드 전용: 확장 시 증가 비율(%) (기본 50 → 1.5배) */
     uint32_t pad; /* v7: shared HASH field dictionary root offset; v6: reserved. */
-    _Atomic uint32_t journal_epoch; /* v8 commit marker, previously tail padding */
 } MRedisHeader;
-#define MREDIS_JOURNAL_VERSION 8U
-_Static_assert(offsetof(MRedisHeader, journal_epoch) == 52, "persistent commit marker");
 
 /* Persistent v7 layout must remain compatible with existing FILE/SHM stores.
  * Shared atomics must be lock-free (no process-private runtime locks). */
@@ -436,9 +433,6 @@ struct MRedisHandle
     size_t out_capacity;
     MRedisOutputBlock *out_blocks;
     pthread_mutex_t out_lock;
-    int journaled;
-    int journal_allocated;
-    uint64_t journal_requested;
 };
 
 #endif /* SHM_TYPES_H */

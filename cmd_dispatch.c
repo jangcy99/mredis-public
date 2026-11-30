@@ -1,7 +1,6 @@
 /*
  * cmd_dispatch.c - 커맨드 디스패치 테이블
  */
-#include "journal.h"
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
@@ -324,7 +323,7 @@ static s_replyObject *cmd_dispatch_impl(MRedisHandle *h, string_t *args[], uint3
 s_replyObject *cmd_dispatch(MRedisHandle *h, string_t *args[], uint32_t argc)
 {
     uint64_t started = mredis_slowlog_start();
-    s_replyObject *result = h && h->journaled ? journal_dispatch(h, args, argc, cmd_dispatch_impl) : cmd_dispatch_impl(h, args, argc);
+    s_replyObject *result = cmd_dispatch_impl(h, args, argc);
     mredis_slowlog_finish(started, args, argc, result);
     return result;
 }

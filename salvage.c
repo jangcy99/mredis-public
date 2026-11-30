@@ -1,4 +1,4 @@
-/* Offline v7 and clean v8 reader. Never enter a mutex or follow a free-list link in the
+/* Offline v7 reader. Never enter a mutex or follow a free-list link in the
  * source. Only exact starts of physically validated live blocks are usable. */
 #include <errno.h>
 #include <fcntl.h>
@@ -62,8 +62,7 @@ static int index_heap(Image *s, uint64_t bytes)
     uint64_t bo = (sizeof(*h) + 7u) & ~UINT64_C(7);
     uint64_t ho = bo + (uint64_t)h->hash_table_size * sizeof(BucketEntry);
     uint64_t start = (ho + sizeof(HeapHeader) + 7u) & ~UINT64_C(7);
-    if ((h->version != MREDIS_FORMAT_VERSION && h->version != MREDIS_JOURNAL_VERSION) ||
-        (h->version == MREDIS_JOURNAL_VERSION && (h->journal_epoch & 1)) || h->initialized != 1 || !h->hash_table_size ||
+    if (h->version != MREDIS_FORMAT_VERSION || h->initialized != 1 || !h->hash_table_size ||
         (h->backend != MREDIS_BACKEND_SHM && h->backend != MREDIS_BACKEND_FILE) ||
         h->bucket_offset != bo || h->heap_header_offset != ho || start > h->mredis_size || h->mredis_size > bytes) return -1;
     const HeapHeader *hh = (const void *)(s->bytes + ho);
@@ -302,13 +301,10 @@ int64_t mredis_salvage(const char *source, MRedisHandle *dst, int *partial)
     {
         got = pread(fd, &header, sizeof(header), 0);
     } while (got < 0 && errno == EINTR);
-    if (got != sizeof(header) || header.initialized != 1 ||
-        (header.version != MREDIS_FORMAT_VERSION && header.version != MREDIS_JOURNAL_VERSION) ||
-        (header.version == MREDIS_JOURNAL_VERSION && (header.journal_epoch & 1))) goto done;
+    if (got != sizeof(header) || header.initialized != 1 || header.version != MREDIS_FORMAT_VERSION) goto done;
     uint64_t logical_size = header.mredis_size;
     if (logical_size < sizeof(header) || logical_size > SIZE_MAX || st.st_size < 0 ||
         logical_size > (uint64_t)st.st_size) goto done;
-    /* A clean journal may still have an untrimmed tail after process exit. */
     s.bytes = malloc((size_t)logical_size);
     if (!s.bytes) goto done;
     for (uint64_t pos = 0; pos < logical_size; )

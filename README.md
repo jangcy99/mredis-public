@@ -16,7 +16,7 @@ work=$(mktemp -d)
 
 To serve this file locally, run `./mredis_resp_server --bind 127.0.0.1 --port 6389 --file "$work/example.db"`.
 
-The default store format is v7. The optional v8 journal provides process-crash recovery for selected HASH and CSET writes and can substantially increase write latency.
+New FILE and SHM stores use format v7.
 
 ## Bindings
 

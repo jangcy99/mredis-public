@@ -1,4 +1,3 @@
-#include "journal.h"
 #include <errno.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
@@ -384,8 +383,6 @@ static s_replyObject *ack(MRedisHandle *h, const char *verb, const void *ch, uin
 }
 s_replyObject *cmd_subscribe(MRedisHandle *h, string_t *args[], uint32_t argc)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return error(h, SHM_ERR_CORRUPT);
     if (argc < 2) return error(h, SHM_ERR_ARGC);
     for (uint32_t i = 1; i < argc; i++)
         if (!args[i]->len) return error(h, SHM_ERR_INVAL);
@@ -459,8 +456,6 @@ fail:
 }
 s_replyObject *cmd_unsubscribe(MRedisHandle *h, string_t *args[], uint32_t argc)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return error(h, SHM_ERR_CORRUPT);
     if (!argc) return error(h, SHM_ERR_ARGC);
     if (listener.count && listener.h != h) return error(h, SHM_ERR_INVAL);
     s_replyObject *out = reply_array(h, argc > 1 ? argc - 1 : listener.count);
@@ -488,8 +483,6 @@ fail:
 }
 static s_replyObject *publish_internal(MRedisHandle *h, string_t *args[], uint32_t argc, int notice)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return error(h, SHM_ERR_CORRUPT);
     if (argc != 3) return error(h, SHM_ERR_ARGC);
     ChannelLock l;
     int rc = acquire(h, args[1]->ptr, args[1]->len, 0, PUBSUB_SUB_INIT_CNT, &l);
@@ -561,8 +554,6 @@ s_replyObject *pubsub_publish_notice(MRedisHandle *h, string_t *args[], uint32_t
 }
 s_replyObject *pubsub_handle_event(MRedisHandle *h, int fd)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return error(h, SHM_ERR_CORRUPT);
     if (!h || fd < 0 || listener.h != h) return error(h, SHM_ERR_INVAL);
     struct signalfd_siginfo si;
     ssize_t n;
@@ -612,7 +603,6 @@ s_replyObject *pubsub_handle_event(MRedisHandle *h, int fd)
         heap_free(h, e->data_offset);
         heap_free(h, off);
         release(h, &l);
-        journal_leave(&admission);
         if (listener.callback) listener.callback(out->element[1]->ptr, out->element[1]->len, out->element[2]->ptr, out->element[2]->len, listener.user);
         return out;
     }
@@ -620,8 +610,6 @@ s_replyObject *pubsub_handle_event(MRedisHandle *h, int fd)
 }
 void pubsub_cleanup(MRedisHandle *h)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return;
     if (!h) return;
     if (mredis_resync_mapping(h) != SHM_OK) return;
     uint64_t start = core_heap_hdr(h)->heap_start;
@@ -679,8 +667,6 @@ void pubsub_cleanup(MRedisHandle *h)
  * All queue offsets remain NULL; existing reap/cleanup can safely release it. */
 int64_t pubsub_channel_interest(MRedisHandle *h, const void *name, uint32_t size, int delta)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return -1;
     if (!h || !name || !size || delta < -1 || delta > 1) return -1;
     ChannelLock l;
     int rc = acquire(h, name, size, delta > 0, 1, &l);
@@ -737,8 +723,6 @@ int64_t pubsub_channel_interest(MRedisHandle *h, const void *name, uint32_t size
 
 int64_t pubsub_live_subscribers(MRedisHandle *h, const void *name, uint32_t size)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return -1;
     ChannelLock l;
     int rc = acquire(h, name, size, 0, PUBSUB_SUB_INIT_CNT, &l);
     if (rc == SHM_ERR_NOT_FOUND) return 0;

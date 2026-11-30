@@ -3,8 +3,6 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <signal.h>
-#include "journal_view.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,11 +26,10 @@ static void usage(FILE *out)
     fprintf(out,
             "mredismgr - mredis storage management (format v%u)\n"
             "Usage:\n"
-            "  mredismgr create [--journal] [--shm|--file] NAME [SIZE] [HASH_COUNT]\n"
+            "  mredismgr create [--shm|--file] NAME [SIZE] [HASH_COUNT]\n"
             "  mredismgr delete [--shm|--file] NAME\n"
             "  mredismgr status [--shm|--file] NAME\n"
             "  mredismgr restore --rdb SNAPSHOT --file NEW_FILE\n"
-            "  mredismgr upgrade --offline V7_FILE --file NEW_FILE\n"
             "  mredismgr salvage --offline SNAPSHOT --file NEW_FILE\n"
             "  mredismgr migrate [--shm|--file] --offline NAME\n"
             "  mredismgr --run [--shm|--file] NAME COMMAND [ARG ...]\n"
@@ -271,9 +268,8 @@ static int read_store(int fd, int backend, MRedisHeader *header, HeapHeader *hea
     uint64_t bucket_offset = align8(sizeof(*header));
     uint64_t heap_offset = align8(bucket_offset + (uint64_t)header->hash_table_size * sizeof(BucketEntry));
     uint64_t heap_start = align8(heap_offset + sizeof(*heap));
-    if (header->initialized != 1 || (header->version != 6 && header->version != MREDIS_FORMAT_VERSION && header->version != MREDIS_JOURNAL_VERSION) || header->backend != (uint32_t)backend || !header->hash_table_size || header->bucket_offset != bucket_offset || header->heap_header_offset != heap_offset || header->mredis_size < heap_start + BLK_OVERHEAD + HEAP_MIN_BLOCK || header->mredis_size > (uint64_t)st->st_size) goto invalid;
-    if (header->version >= MREDIS_FORMAT_VERSION && (!header->pad || (uint64_t)header->pad + sizeof(HashFieldDictionary) > (uint64_t)st->st_size)) goto invalid;
-    if (header->version == MREDIS_JOURNAL_VERSION && (header->journal_epoch & 1)) return 0;
+    if (header->initialized != 1 || (header->version != 6 && header->version != MREDIS_FORMAT_VERSION) || header->backend != (uint32_t)backend || !header->hash_table_size || header->bucket_offset != bucket_offset || header->heap_header_offset != heap_offset || header->mredis_size < heap_start + BLK_OVERHEAD + HEAP_MIN_BLOCK || header->mredis_size > (uint64_t)st->st_size) goto invalid;
+    if (header->version == MREDIS_FORMAT_VERSION && (!header->pad || (uint64_t)header->pad + sizeof(HashFieldDictionary) > (uint64_t)st->st_size)) goto invalid;
     if (pread(fd, heap, sizeof(*heap), (off_t)heap_offset) != (ssize_t)sizeof(*heap)) goto invalid;
     uint64_t size = heap_rebuild_pending(heap) ? heap->heap_size & ~HEAP_REBUILD_PENDING : heap->heap_size;
     if (heap->heap_start != heap_start || size < BLK_OVERHEAD + HEAP_MIN_BLOCK || size > (uint64_t)st->st_size - heap_start) goto invalid;
@@ -315,11 +311,6 @@ static int inspect_or_delete(const char *name, int backend, int deleting)
         printf("deleted backend=%s name=%s\n", backend == MREDIS_BACKEND_FILE ? "FILE" : "SHM", name);
         return 0;
     }
-    if (header.version == MREDIS_JOURNAL_VERSION && (header.journal_epoch & 1))
-    {
-        printf("name=%s\nstate=journal_replay_pending\nformat_version=%u\n", name, header.version);
-        return 0;
-    }
     if (heap_rebuild_pending(&heap))
     {
         printf("name=%s\nstate=heap_recovery_pending\n", name);
@@ -341,57 +332,9 @@ static int inspect_or_delete(const char *name, int backend, int deleting)
     return 0;
 }
 
-/* An offline lease pins the source for the entire copy. Publish only after
- * checking the destination with the v8 engine on this host. */
-static MRedisHandle *upgrade_copy(const char *src, const char *dst)
-{
-    int in = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (in < 0) return NULL;
-    MRedisHandle *h = NULL;
-    struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
-    sigemptyset(&ignore.sa_mask);
-    if (sigaction(SIGIO, &ignore, &previous))
-    {
-        close(in);
-        return NULL;
-    }
-    int out = -1;
-    MRedisHeader hdr;
-    HeapHeader heap;
-    struct stat st;
-    if (fcntl(in, F_SETLEASE, F_RDLCK) || read_store(in, MREDIS_BACKEND_FILE, &hdr, &heap, &st) ||
-        hdr.version != MREDIS_FORMAT_VERSION || hdr.mredis_size != (uint64_t)st.st_size) goto done;
-    out = open(dst, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-    if (out < 0) goto done;
-    unsigned char buf[65536];
-    for (off_t pos = 0; pos < st.st_size; )
-    {
-        size_t bytes = st.st_size - pos < (off_t)sizeof(buf) ? (size_t)(st.st_size - pos) : sizeof(buf);
-        ssize_t n = pread(in, buf, bytes, pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || pwrite(out, buf, n, pos) != n) goto done;
-        pos += n;
-    }
-    uint32_t epoch = 0, version = MREDIS_JOURNAL_VERSION;
-    if (fcntl(in, F_GETLEASE) != F_RDLCK ||
-        pwrite(out, &epoch, sizeof(epoch), offsetof(MRedisHeader, journal_epoch)) != sizeof(epoch) ||
-        pwrite(out, &version, sizeof(version), offsetof(MRedisHeader, version)) != sizeof(version)) goto done;
-    h = mredis_open(dst, MREDIS_BACKEND_FILE);
-    if (h && journal_view_probe(h))
-    {
-        mredis_close_nosync(h);
-        h = NULL;
-    }
-done:
-    if (out >= 0) close(out);
-    close(in);
-    sigaction(SIGIO, &previous, NULL);
-    return h;
-}
-
 /* Build under a private sibling directory. Only a verified, synced inode
  * can acquire the requested name, even when two restores race. */
-static int restore_file(const char *snapshot, const char *dest, int salvage, int upgrade)
+static int restore_file(const char *snapshot, const char *dest, int salvage)
 {
     char directory[PATH_MAX], work[PATH_MAX], store[PATH_MAX];
     if (!*dest || strlen(dest) >= sizeof(directory)) return 2;
@@ -418,17 +361,16 @@ static int restore_file(const char *snapshot, const char *dest, int salvage, int
     strcpy(store, work);
     strcat(store, "/store");
     int result = 1;
-    RdbHandle *rdb = (salvage || upgrade) ? NULL : rdb_open(snapshot);
+    RdbHandle *rdb = salvage ? NULL : rdb_open(snapshot);
     int partial = 0;
     mode_t original_mask = umask(0077);
-    MRedisHandle *h = upgrade ? upgrade_copy(snapshot, store) : (salvage || rdb) ? mredis_create(store, 16ULL << 20, DEFAULT_HASH_COUNT, MREDIS_BACKEND_FILE) : NULL;
+    MRedisHandle *h = (salvage || rdb) ? mredis_create(store, 16ULL << 20, DEFAULT_HASH_COUNT, MREDIS_BACKEND_FILE) : NULL;
     umask(original_mask);
     if (!h) goto done;
-    int64_t keys = upgrade ? 0 : salvage ? mredis_salvage(snapshot, h, &partial) : rdb_load_required(rdb, h);
+    int64_t keys = salvage ? mredis_salvage(snapshot, h, &partial) : rdb_load_required(rdb, h);
     if (keys < 0 || mredis_heap_validate_integrity(h) != SHM_OK) goto done;
     s_replyObject *count = mredisCommand(h, "DBSIZE");
-    int matched = count && count->type == REPLY_INTEGER && (upgrade || count->integer == keys);
-    if (upgrade && matched) keys = count->integer;
+    int matched = count && count->type == REPLY_INTEGER && count->integer == keys;
     reply_free(count);
     if (!matched || mredis_sync(h, 0) != SHM_OK || fsync(h->fd) < 0) goto done;
     mredis_close_nosync(h);
@@ -468,11 +410,10 @@ int main(int argc, char *argv[])
     }
     if (!strcmp(argv[1], "--run") || !strcmp(argv[1], "--file") || !strcmp(argv[1], "--shm") || !strcmp(argv[2], "--run")) return run_command(argc, argv);
     int salvage = !strcasecmp(argv[1], "salvage");
-    int upgrade = !strcasecmp(argv[1], "upgrade");
-    if (upgrade || salvage || !strcasecmp(argv[1], "restore"))
+    if (salvage || !strcasecmp(argv[1], "restore"))
     {
-        if (argc != 6 || strcmp(argv[2], (salvage || upgrade) ? "--offline" : "--rdb") || strcmp(argv[4], "--file")) goto usage_error;
-        return restore_file(argv[3], argv[5], salvage, upgrade);
+        if (argc != 6 || strcmp(argv[2], salvage ? "--offline" : "--rdb") || strcmp(argv[4], "--file")) goto usage_error;
+        return restore_file(argv[3], argv[5], salvage);
     }
     int creating = !strcasecmp(argv[1], "create");
     int deleting = !strcasecmp(argv[1], "delete");
@@ -486,7 +427,6 @@ int main(int argc, char *argv[])
     int backend = MREDIS_BACKEND_SHM;
     int backend_set = 0;
     int offline = 0;
-    int journal = 0;
     const char *args[3];
     int count = 0;
     for (int i = 2; i < argc; i++)
@@ -497,7 +437,6 @@ int main(int argc, char *argv[])
             backend = !strcmp(argv[i], "--file") ? MREDIS_BACKEND_FILE : MREDIS_BACKEND_SHM;
             backend_set = 1;
         }
-        else if (creating && !journal && !strcmp(argv[i], "--journal")) journal = 1;
         else if (!strcmp(argv[i], "--offline") && migrating && !offline)
         {
             offline = 1;
@@ -549,7 +488,7 @@ int main(int argc, char *argv[])
         return 2;
     }
     mredis_set_debug_level(DBG_ERROR);
-    MRedisHandle *h = mredis_create_format(name, size, (uint32_t)hash_count, backend, journal ? MREDIS_JOURNAL_VERSION : MREDIS_FORMAT_VERSION);
+    MRedisHandle *h = mredis_create(name, size, (uint32_t)hash_count, backend);
     if (!h)
     {
         fprintf(stderr, "mredismgr: create failed for %s (existing store, permissions, storage or memory)\n", name);

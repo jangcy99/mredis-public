@@ -72,7 +72,6 @@ static inline int mredis_data_range_valid(MRedisHandle *h, uint64_t offset, uint
  * 디스크 파일 경로로 해석된다.
  * ============================================================ */
 MRedisHandle *mredis_create(const char *name, uint64_t size, uint32_t hash_table_size, int backend);
-MRedisHandle *mredis_create_format(const char *name, uint64_t size, uint32_t hash_table_size, int backend, unsigned version);
 MRedisHandle *mredis_open(const char *name, int backend);
 void mredis_close(MRedisHandle *h);
 void mredis_close_nosync(MRedisHandle *h);
@@ -105,7 +104,6 @@ void mredis_set_grow_policy(MRedisHandle *h, uint32_t threshold_pct, uint32_t st
  * 직접 잠그므로 호출자는 락을 잡지 않은 상태에서 호출해야 한다.
  * heap_alloc()/nameentry_alloc() 은 임계치 초과 또는 할당 실패 시
  * 이 함수를 자동으로 호출한다. */
-void mredis_check_file_growth(MRedisHandle *h);
 int mredis_grow(MRedisHandle *h, uint64_t new_size);
 
 /* 파일 백엔드 전용: 다른 프로세스가 mredis_grow() 로 파일을 확장한 뒤,

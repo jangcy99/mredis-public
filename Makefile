@@ -6,7 +6,7 @@ LDLIBS += -lrt -lpthread -lm
 JDK_HOME ?= $(JAVA_HOME)
 PREFIX ?= /usr/local
 
-CORE_SRCS = journal.c journal_view.c mredis_api.c mredis_log.c pubsub_bus.c latest_record.c subscribex.c net_pubsub.c hash_field_dict.c mredis_command.c direct_pubsub.c mredis_core.c mredis_reply.c siphash.c skiplist.c mredis_audit.c rdb.c
+CORE_SRCS = mredis_api.c mredis_log.c pubsub_bus.c latest_record.c subscribex.c net_pubsub.c hash_field_dict.c mredis_command.c direct_pubsub.c mredis_core.c mredis_reply.c siphash.c skiplist.c mredis_audit.c rdb.c
 CMD_SRCS  = cmd_help.c cmd_hjoin.c cmd_stats.c cmd_mlhset.c cmd_kv.c cmd_zset.c cmd_hash.c cmd_keys.c cmd_del.c \
             cmd_bset.c cmd_cset.c cmd_set.c cmd_hiset.c cmd_bhset.c \
             cmd_lset.c cmd_lhset.c cmd_zhset.c cmd_chset.c field_schema.c cmd_fields.c \
@@ -25,8 +25,10 @@ shared: libmredis.so
 
 -include $(LIB_OBJS:.o=.d) r_server.d mredismgr.d salvage.d
 
-libmredis.a: $(LIB_OBJS)
-	$(AR) rcs $@ $^
+libmredis.a: $(LIB_OBJS) Makefile
+	$(RM) $@.tmp
+	$(AR) rcs $@.tmp $(LIB_OBJS)
+	mv -f $@.tmp $@
 
 libmredis.so.1: $(LIB_OBJS) mredis.map
 	$(CC) $(LDFLAGS) -shared -Wl,-z,defs -Wl,-soname,libmredis.so.1 -Wl,--version-script=mredis.map -o $@ $(LIB_OBJS) $(LDLIBS)

@@ -127,7 +127,7 @@ JNIEXPORT void JNICALL Java_com_mredis_MRedis_nativeDestroy(JNIEnv *env, jclass 
     MRedisHeader header;
     struct stat st;
     int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && pread(fd, &header, sizeof header, 0) == sizeof header;
-    if (valid) valid = header.initialized == 1 && (header.version == 6 || header.version == MREDIS_FORMAT_VERSION || header.version == MREDIS_JOURNAL_VERSION) &&
+    if (valid) valid = header.initialized == 1 && (header.version == 6 || header.version == MREDIS_FORMAT_VERSION) &&
                        header.backend == (uint32_t)backend && header.mredis_size <= (uint64_t)st.st_size && header.mredis_size >= (16ULL << 20);
     if (valid)
     {
@@ -136,7 +136,7 @@ JNIEXPORT void JNICALL Java_com_mredis_MRedis_nativeDestroy(JNIEnv *env, jclass 
         uint64_t start = (heap + sizeof(HeapHeader) + 7u) & ~UINT64_C(7);
         valid = header.hash_table_size && header.bucket_offset == bucket && header.heap_header_offset == heap &&
                 header.mredis_size >= start + BLK_OVERHEAD + HEAP_MIN_BLOCK;
-        if (valid && header.version >= MREDIS_FORMAT_VERSION) valid = header.pad && (uint64_t)header.pad + sizeof(HashFieldDictionary) <= header.mredis_size;
+        if (valid && header.version == MREDIS_FORMAT_VERSION) valid = header.pad && (uint64_t)header.pad + sizeof(HashFieldDictionary) <= header.mredis_size;
     }
     close(fd);
     if (!valid) fail(env, "java/lang/IllegalArgumentException", "refusing to delete an invalid mredis store");

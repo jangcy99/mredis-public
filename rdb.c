@@ -22,7 +22,6 @@
  * [uint32_t crc32]  EOF 바이트까지 전체 CRC
  */
 
-#include "journal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1504,8 +1503,6 @@ static int load_zhset(RdbReader *r, MRedisHandle *h,
 /* 힙의 행/스키마 blob 은 4바이트 정렬이 보장되지 않으므로 memcpy 로 읽는다 */
 int rdb_save(RdbHandle *rdb, MRedisHandle *shm)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(shm, &admission, 0)) return -1;
     if (!rdb || !shm || !rdb->path) return SHM_ERR;
     rdb->last_status = -1;
     if (shm->backend == MREDIS_BACKEND_FILE && mredis_resync_mapping(shm) != SHM_OK) return SHM_ERR;
@@ -1846,8 +1843,6 @@ static int load_hash(RdbReader *r, MRedisHandle *shm,
  * ============================================================ */
 static int64_t rdb_load_file(RdbHandle *rdb, MRedisHandle *shm, int required)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(shm, &admission, 1)) return -1;
     if (!rdb || !shm || !rdb->path) return -1;
 
     int fd = open(rdb->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);

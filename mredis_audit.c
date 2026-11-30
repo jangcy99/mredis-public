@@ -1,4 +1,3 @@
-#include "journal.h"
 #include "latest_record.h"
 /* A complete audit holds the namespace and heap stable and only inspects
  * containers whose mutex it can acquire immediately. */
@@ -515,8 +514,6 @@ static int collect_dictionary(MRedisHandle *h, OffsetSet *set, uint64_t root)
 
 void mredis_heap_audit_missing(MRedisHandle *h, int verbose)
 {
-    JOURNAL_GUARD(admission);
-    if (journal_enter(h, &admission, 0)) return;
     if (!h || mredis_resync_mapping(h) != SHM_OK) return;
     MRedisHeader *hdr = core_mredis_hdr(h);
     uint64_t mapped = h->size;
