@@ -14,7 +14,7 @@
 #include "cmd_kv.h"
 #include "cmd_cset.h"
 #include "cmd_set.h"
-#include "skiplist.h"
+#include "cmd_zhset.h"
 #include "cmd_bset.h"
 #include "cmd_lset.h"
 #include "cmd_bhset.h"
@@ -28,6 +28,7 @@
 typedef struct {
     uint64_t off, size;
     unsigned seen;
+    uint64_t zh_owner; /* Pending match between ordered and hash indexes. */
 } Block;
 
 typedef struct {
@@ -102,7 +103,7 @@ static int index_heap(Image *s, uint64_t bytes)
                 s->blocks = new_blocks;
                 s->capacity = cap;
             }
-            s->blocks[s->count++] = (Block){off + sizeof(head), n, 0};
+            s->blocks[s->count++] = (Block){.off = off + sizeof(head), .size = n};
         }
         off += n + BLK_OVERHEAD;
     }
@@ -291,6 +292,90 @@ static int copy_zset(Image *s, MRedisHandle *dst, const Candidate *key)
         off = n->forward[0];
     }
     return count != h->length || h->tail_offset != (count ? prev : OFFSET_NULL);
+}
+
+static int write_zhfield(MRedisHandle *dst, const Candidate *key, double score,
+                         const char *field, uint32_t flen, const char *value, uint32_t vlen)
+{
+    char text[32];
+    int n = snprintf(text, sizeof(text), "%.17g", score);
+    if (n <= 0 || (size_t)n >= sizeof(text)) return -1;
+    const char *argv[] = {"ZHSET", key->key, text, field, value};
+    size_t lens[] = {5, key->entry->key_len, (size_t)n, flen, vlen};
+    s_replyObject *r = mredisCommandArgv(dst, 5, argv, lens);
+    int rc = !r || r->type == REPLY_ERROR ? -1 : r->type != REPLY_INTEGER || r->integer != 1;
+    reply_free(r);
+    return rc;
+}
+
+static int copy_zhset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    uint64_t body = key->entry->data_offset;
+    const ZHHeader *h = span(s, body, sizeof(*h));
+    if (!h || !h->cur_level || h->cur_level > SL_MAX_LEVEL || h->length > s->count ||
+        !h->n_buckets || h->n_buckets > ZHSET_MAX_BUCKETS || (h->n_buckets & (h->n_buckets - 1))) return 1;
+    const uint64_t *buckets = span(s, h->bucket_offset, (uint64_t)h->n_buckets * sizeof(*buckets));
+    uint64_t next[SL_MAX_LEVEL];
+    const ZHNode *head = span(s, h->head_offset, sizeof(*head) + sizeof(next));
+    if (!head || head->level_count != SL_MAX_LEVEL || !buckets) return 1;
+    memcpy(next, head->forward, sizeof(next));
+    uint64_t prev = OFFSET_NULL, count = 0;
+    const ZHNode *last = NULL;
+    while (next[0] != OFFSET_NULL)
+    {
+        uint64_t off = next[0];
+        Block *b = block(s, off, sizeof(ZHNode));
+        if (!b || off == h->head_offset || ++count > h->length) return 1;
+        const ZHNode *n = (const void *)(s->bytes + off);
+        if (!n->level_count || n->level_count > h->cur_level || n->backward_offset != prev ||
+            b->size < sizeof(*n) + n->level_count * sizeof(uint64_t) || !n->field_len || n->score != n->score) return 1;
+        const char *field = span(s, n->data_offset, (uint64_t)n->field_len + n->val_len);
+        if (!field || (last && sl_cmp(last->score, s->bytes + last->data_offset, last->field_len,
+                                      n->score, field, n->field_len) >= 0)) return 1;
+        uint64_t hash = mredis_hash(field, n->field_len);
+        if (n->hash != (uint32_t)(hash ^ (hash >> 32))) return 1;
+        for (unsigned level = 0; level < n->level_count; level++)
+        {
+            if (next[level] != off) return 1;
+            next[level] = n->forward[level];
+        }
+        b->zh_owner = body;
+        last = n;
+        prev = off;
+    }
+    if (prev != h->tail_offset || count != h->length) return 1;
+    for (unsigned level = 0; level < SL_MAX_LEVEL; level++) if (next[level] != OFFSET_NULL) return 1;
+
+    /* Every ordered node must occur exactly once in its field hash bucket. */
+    for (uint32_t i = 0; i < h->n_buckets; i++)
+    {
+        for (uint64_t off = buckets[i]; off != OFFSET_NULL; )
+        {
+            Block *b = block(s, off, sizeof(ZHNode));
+            if (!b || b->zh_owner != body) return 1;
+            const ZHNode *n = (const void *)(s->bytes + off);
+            if ((n->hash & (h->n_buckets - 1)) != i) return 1;
+            b->zh_owner = 0;
+            count--;
+            off = n->hnext_offset;
+        }
+    }
+    if (count) return 1;
+    if (!h->length)
+    {
+        int rc = write_zhfield(dst, key, 0, "x", 1, "", 0);
+        if (rc) return rc;
+        return command(dst, "ZHDEL", key, "x", 1, NULL, 0, 1);
+    }
+    for (uint64_t off = head->forward[0]; off != OFFSET_NULL; )
+    {
+        const ZHNode *n = (const void *)(s->bytes + off);
+        const char *field = (const char *)s->bytes + n->data_offset;
+        int rc = write_zhfield(dst, key, n->score, field, n->field_len, field + n->field_len, n->val_len);
+        if (rc) return rc;
+        off = n->forward[0];
+    }
+    return 0;
 }
 
 typedef struct {
@@ -590,6 +675,7 @@ static int copy_body(Image *s, MRedisHandle *dst, Candidate *key)
     if (e->type == ENTRY_HASH) return copy_hash(s, dst, key);
     if (e->type == ENTRY_CSET) return copy_cset(s, dst, key);
     if (e->type == ENTRY_SET) return copy_set(s, dst, key);
+    if (e->type == ENTRY_ZHSET) return copy_zhset(s, dst, key);
     if (e->type == ENTRY_ZSET) return copy_zset(s, dst, key);
     if (e->type == ENTRY_BSET) return copy_bset(s, dst, key);
     if (e->type == ENTRY_LSET) return copy_lset(s, dst, key);
