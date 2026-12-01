@@ -324,26 +324,44 @@ s_replyObject *cmd_dbsize(MRedisHandle *h, string_t *args[], uint32_t argc)
 {
     (void)args;
     if (argc != 1) return reply_error(h, SHM_ERR_ARGC, "usage: DBSIZE");
-    string_t verb = STR_LIT("SCAN"), cursor = STR_LIT("0"), option = STR_LIT("COUNT"), amount = STR_LIT("10000");
-    char text[32];
-    string_t *scan[] = {&verb, &cursor, &option, &amount};
+    uint32_t buckets = core_mredis_hdr(h)->hash_table_size;
     int64_t total = 0;
-    do
+    for (uint32_t b = 0; b < buckets; b++)
     {
-        s_replyObject *page = cmd_scan(h, scan, 4);
-        if (!page || page->type != REPLY_ARRAY) return page ? page : reply_error(h, SHM_ERR_NOMEM, "out of memory");
-        if (page->elements < 2 || !page->element[0] || page->element[0]->type != REPLY_STRING ||
-            page->element[0]->len >= sizeof(text) || !page->element[1] || page->element[1]->type != REPLY_ARRAY)
+        int rc = bucket_lock_mapped(h, b);
+        if (rc != SHM_OK) return reply_error(h, rc, "store scan failed");
+        MRedisChainGuard guard = {0};
+        uint64_t remaining = atomic_load_explicit(&h->size, memory_order_acquire) / sizeof(NameEntry);
+        uint64_t off = core_get_bucket(h, b)->head_offset;
+        while (off != OFFSET_NULL)
         {
-            reply_free(page);
-            return reply_error(h, SHM_ERR_CORRUPT, "invalid scan reply");
+            if (!remaining-- || !mredis_chain_step(&guard, off) || off % _Alignof(NameEntry) ||
+                !mredis_data_range_valid(h, off, sizeof(NameEntry)))
+            {
+                rc = mredis_lock_failure();
+                break;
+            }
+            const NameEntry *entry = OFF2PTR(h, off);
+            if (!mredis_data_range_valid(h, entry->key_offset, entry->key_len))
+            {
+                rc = mredis_lock_failure();
+                break;
+            }
+            const void *key = entry->key_len ? OFF2PTR(h, entry->key_offset) : "";
+            if (!mredis_pubsub_internal_key(entry->type, key, entry->key_len))
+            {
+                if (total == INT64_MAX)
+                {
+                    rc = SHM_ERR_OVERFLOW;
+                    break;
+                }
+                total++;
+            }
+            off = entry->next_offset;
         }
-        total += (int64_t)page->element[1]->elements;
-        cursor.len = (uint32_t)page->element[0]->len;
-        memcpy(text, page->element[0]->ptr, cursor.len);
-        text[cursor.len] = '\0';
-        cursor.ptr = text;
-        reply_free(page);
-    } while (cursor.len != 1 || text[0] != '0');
+        bucket_unlock(h, b);
+        if (rc == SHM_ERR_OVERFLOW) return reply_error(h, rc, "key count overflow");
+        if (rc != SHM_OK) return reply_error(h, rc, "store scan failed");
+    }
     return reply_integer(h, total);
 }

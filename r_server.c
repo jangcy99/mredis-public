@@ -173,7 +173,8 @@ static int resp_encode(RespWriter *w, const s_replyObject *r)
 {
     char header[128];
     int n;
-    if (!r) return resp_bytes(w, "$-1\r\n", 5);
+    static const char oom[] = "-ERR out of memory\r\n";
+    if (!r) return resp_bytes(w, oom, sizeof(oom) - 1);
     switch (r->type)
     {
     case REPLY_STATUS:

@@ -309,6 +309,7 @@ static s_replyObject *cmd_dispatch_impl(MRedisHandle *h, string_t *args[], uint3
                 reply_free(result);
                 return reply_error(h, command_error, "store synchronization or lock failed");
             }
+            if (!result) return reply_error(h, SHM_ERR_NOMEM, "out of memory");
             return result;
         }
     }
