@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,15 @@
 #include "cmd_hash.h"
 #include "cmd_kv.h"
 #include "cmd_cset.h"
+#include "cmd_set.h"
+#include "skiplist.h"
+#include "cmd_bset.h"
+#include "cmd_lset.h"
+#include "cmd_bhset.h"
+#include "cmd_lhset.h"
+#include "cmd_chset.h"
+#include "cmd_mlhset.h"
+
 #include "hash_field_dict.h"
 #include "mredis_command.h"
 
@@ -68,7 +78,7 @@ static int index_heap(Image *s, uint64_t bytes)
     const HeapHeader *hh = (const void *)(s->bytes + ho);
     uint64_t size = hh->heap_size;
     if (heap_rebuild_pending(hh)) size &= ~HEAP_REBUILD_PENDING;
-    if (hh->heap_start != start || size < BLK_OVERHEAD + HEAP_MIN_BLOCK || size > h->mredis_size - start) return -1;
+    if (hh->heap_start != start || size < BLK_OVERHEAD + HEAP_MIN_BLOCK || size > bytes - start) return -1;
     uint64_t end = start + size;
     for (uint64_t off = start; off < end; )
     {
@@ -79,6 +89,7 @@ static int index_heap(Image *s, uint64_t bytes)
         if (!blk_hdr_valid(head) || n < HEAP_MIN_BLOCK || n % 8 || n > end - off - BLK_OVERHEAD) return -1;
         if (blk_hdr_used(head))
         {
+            if (off >= h->mredis_size || (n + BLK_OVERHEAD) > h->mredis_size - off) return -1;
             BlockFooter foot;
             memcpy(&foot, s->bytes + off + sizeof(head) + n, sizeof(foot));
             if (!blk_ftr_valid(foot) || blk_ftr_size(foot) != n) return -1;
@@ -227,11 +238,365 @@ static int copy_cset(Image *s, MRedisHandle *dst, const Candidate *key)
     return 0;
 }
 
+static const void *array_span(Image *s, uint64_t off, uint64_t count, uint64_t cap, size_t width)
+{
+    if (count > cap || cap > UINT64_MAX / width) return NULL;
+    return span(s, off, cap * width);
+}
+
+static int copy_set(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const SetHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    if (!h || !h->n_buckets || h->n_buckets > SET_BUCKETS) return 1;
+    uint64_t count = 0;
+    for (unsigned b = 0; b < h->n_buckets; b++)
+    {
+        MRedisChainGuard cycle = {0};
+        for (uint64_t off = h->buckets[b]; off != OFFSET_NULL; )
+        {
+            const SetEntry *e = span(s, off, sizeof(*e));
+            const void *member = e ? span(s, e->member_offset, e->member_len) : NULL;
+            if (!member || !mredis_chain_step(&cycle, off) || ++count > s->count ||
+                mredis_field_hash(member, e->member_len, h->n_buckets) != b) return 1;
+            int rc = command(dst, "SADD", key, member, e->member_len, NULL, 0, 1);
+            if (rc) return rc;
+            off = e->next_offset;
+        }
+    }
+    if (count != h->member_count) return 1;
+    if (count) return 0;
+    int rc = command(dst, "SADD", key, "x", 1, NULL, 0, 1);
+    if (rc) return rc;
+    return command(dst, "SREM", key, "x", 1, NULL, 0, 1);
+}
+
+static int copy_zset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const ZSetHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    const SkipNode *head = h ? span(s, h->head_offset, sizeof(*head)) : NULL;
+    if (!head) return 1;
+    int rc = command(dst, "ZCREATE", key, NULL, 0, NULL, 0, 0);
+    if (rc) return rc;
+    uint64_t prev = h->head_offset, count = 0;
+    for (uint64_t off = head->forward[0]; off != OFFSET_NULL; )
+    {
+        const SkipNode *n = span(s, off, sizeof(*n));
+        const void *member = n ? span(s, n->member_offset, n->member_len) : NULL;
+        if (!member || n->backward_offset != prev || ++count > s->count || n->score != n->score) return 1;
+        char score[32];
+        int len = snprintf(score, sizeof(score), "%.17g", n->score);
+        rc = command(dst, "ZADD", key, score, len, member, n->member_len, 1);
+        if (rc) return rc;
+        prev = off;
+        off = n->forward[0];
+    }
+    return count != h->length || h->tail_offset != (count ? prev : OFFSET_NULL);
+}
+
+typedef struct {
+    const char *argv[4 + MLH_MAX_INDEX * 3 + FS_MAX_FIELD * 2];
+    size_t lens[4 + MLH_MAX_INDEX * 3 + FS_MAX_FIELD * 2];
+    unsigned n;
+} RowArgs;
+
+static void append_arg(RowArgs *a, const void *bytes, size_t len)
+{
+    a->argv[a->n] = bytes;
+    a->lens[a->n++] = len;
+}
+
+static int take_u32(const unsigned char **p, const unsigned char *end, uint32_t *out)
+{
+    if ((size_t)(end - *p) < 4) return 0;
+    memcpy(out, *p, 4);
+    *p += 4;
+    return 1;
+}
+
+static int read_schema(Image *s, uint64_t off, uint32_t bytes, uint32_t count, FsEnt *fields)
+{
+    if (off == OFFSET_NULL) return bytes || count;
+    const unsigned char *p = span(s, off, bytes);
+    if (!p || count > FS_MAX_FIELD) return 1;
+    const unsigned char *end = p + bytes;
+    uint32_t n;
+    if (!take_u32(&p, end, &n) || n != count) return 1;
+    for (unsigned i = 0; i < n; i++)
+    {
+        uint32_t len;
+        if (!take_u32(&p, end, &len) || len > (size_t)(end - p)) return 1;
+        for (unsigned j = 0; len && j < i; j++) if (fields[j].len == len && !memcmp(p, fields[j].name, len)) return 1;
+        fields[i] = (FsEnt){.name = (const char *)p, .len = len};
+        p += len;
+    }
+    return p != end;
+}
+
+static int write_row(Image *s, MRedisHandle *dst, RowArgs *args, const FsEnt *fields, unsigned nf,
+                     uint64_t off, unsigned bytes, unsigned pairs)
+{
+    const unsigned char *p = span(s, off, bytes);
+    if (!p || !pairs || pairs > nf) return 1;
+    const unsigned char *end = p + bytes;
+    uint32_t n;
+    unsigned char seen[FS_MAX_FIELD] = {0};
+    if (!take_u32(&p, end, &n) || n != pairs) return 1;
+    for (unsigned i = 0; i < pairs; i++)
+    {
+        uint32_t id, len;
+        if (!take_u32(&p, end, &id) || id >= nf || seen[id] || !fields[id].len ||
+            !take_u32(&p, end, &len) || len > (size_t)(end - p)) return 1;
+        seen[id] = 1;
+        append_arg(args, fields[id].name, fields[id].len);
+        append_arg(args, p, len);
+        p += len;
+    }
+    if (p != end) return 1;
+    s_replyObject *r = mredisCommandArgv(dst, args->n, args->argv, args->lens);
+    int rc = !r || r->type == REPLY_ERROR ? -1 : r->type != REPLY_INTEGER || r->integer != 1;
+    reply_free(r);
+    return rc;
+}
+
+static int copy_bset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const BSetHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    if (!h) return 1;
+    uint64_t dest;
+    if (bset_acquire(dst, key->key, key->entry->key_len, 1, &dest) != SHM_OK) return -1;
+    bset_release(dst, dest);
+    const BSetEntry *array = array_span(s, h->array_offset, h->count, h->capacity, sizeof(*array));
+    if (h->count && !array) return 1;
+    for (uint64_t i = 0; i < h->count; i++)
+    {
+        const BSetEntry *e = array + i;
+        char score[32];
+        int len = snprintf(score, sizeof(score), "%" PRIu64, e->score);
+        const void *value = span(s, e->offset, e->vlen);
+        if (!value) return 1;
+        int rc = command(dst, "BSET", key, score, len, value, e->vlen, 1);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int copy_lset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const LSetHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    if (!h) return 1;
+    uint64_t dest;
+    if (lset_acquire(dst, key->key, key->entry->key_len, 1, &dest) != SHM_OK) return -1;
+    lset_release(dst, dest);
+    const LSetEntry *array = array_span(s, h->array_offset, h->count, h->capacity, sizeof(*array));
+    if (h->count && !array) return 1;
+    for (uint64_t i = 0; i < h->count; i++)
+    {
+        const LSetEntry *e = array + i;
+        const char *score = span(s, e->score_offset, e->score_len);
+        if (!score) return 1;
+        uint32_t len = e->score_len;
+        const void *value = span(s, e->val_offset, e->vlen);
+        if (!value) return 1;
+        int rc = command(dst, "LSET", key, score, len, value, e->vlen, 1);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int copy_schema(Image *s, MRedisHandle *dst, uint64_t src, uint32_t bytes, uint32_t count,
+                       uint64_t *offset, uint32_t *size, uint32_t *fields)
+{
+    if (!bytes) return 0;
+    uint64_t off = heap_alloc(dst, bytes);
+    if (off == OFFSET_NULL) return -1;
+    memcpy(OFF2PTR(dst, off), s->bytes + src, bytes);
+    *offset = off;
+    *size = bytes;
+    *fields = count;
+    return 0;
+}
+
+static int copy_bhset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const BHHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    if (!h) return 1;
+    FsEnt fields[FS_MAX_FIELD];
+    if (read_schema(s, h->schema_offset, h->schema_bytes, h->nschema, fields)) return 1;
+    uint64_t dest;
+    if (bhset_acquire(dst, key->key, key->entry->key_len, 1, &dest) != SHM_OK) return -1;
+    BHHeader *out = OFF2PTR(dst, dest);
+    if (copy_schema(s, dst, h->schema_offset, h->schema_bytes, h->nschema,
+                    &out->schema_offset, &out->schema_bytes, &out->nschema))
+    {
+        bhset_release(dst, dest);
+        return -1;
+    }
+    bhset_release(dst, dest);
+    const BHEntry *array = array_span(s, h->array_offset, h->count, h->capacity, sizeof(*array));
+    if (h->count && !array) return 1;
+    for (uint64_t i = 0; i < h->count; i++)
+    {
+        const BHEntry *e = array + i;
+        char score[32];
+        int len = snprintf(score, sizeof(score), "%" PRIu64, e->score);
+        RowArgs args = {.argv = {"BHSET", key->key}, .lens = {5, key->entry->key_len}, .n = 2};
+        append_arg(&args, score, len);
+        int rc = write_row(s, dst, &args, fields, h->nschema, e->row_offset, e->row_bytes, e->npairs);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int copy_lhset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const LHHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    if (!h) return 1;
+    FsEnt fields[FS_MAX_FIELD];
+    if (read_schema(s, h->schema_offset, h->schema_bytes, h->nschema, fields)) return 1;
+    uint64_t dest;
+    if (lhset_acquire(dst, key->key, key->entry->key_len, 1, &dest) != SHM_OK) return -1;
+    LHHeader *out = OFF2PTR(dst, dest);
+    if (copy_schema(s, dst, h->schema_offset, h->schema_bytes, h->nschema,
+                    &out->schema_offset, &out->schema_bytes, &out->nschema))
+    {
+        lhset_release(dst, dest);
+        return -1;
+    }
+    lhset_release(dst, dest);
+    const LHEntry *array = array_span(s, h->array_offset, h->count, h->capacity, sizeof(*array));
+    if (h->count && !array) return 1;
+    for (uint64_t i = 0; i < h->count; i++)
+    {
+        const LHEntry *e = array + i;
+        const char *score = span(s, e->score_offset, e->score_len);
+        if (!score) return 1;
+        uint32_t len = e->score_len;
+        RowArgs args = {.argv = {"LHSET", key->key}, .lens = {5, key->entry->key_len}, .n = 2};
+        append_arg(&args, score, len);
+        int rc = write_row(s, dst, &args, fields, h->nschema, e->row_offset, e->row_bytes, e->npairs);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int copy_chset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const CHHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    if (!h) return 1;
+    FsEnt fields[FS_MAX_FIELD];
+    if (read_schema(s, h->schema_offset, h->schema_bytes, h->nschema, fields)) return 1;
+    uint64_t dest;
+    if (chset_acquire(dst, key->key, key->entry->key_len, 1, &dest) != SHM_OK) return -1;
+    CHHeader *out = OFF2PTR(dst, dest);
+    if (copy_schema(s, dst, h->schema_offset, h->schema_bytes, h->nschema,
+                    &out->schema_offset, &out->schema_bytes, &out->nschema))
+    {
+        chset_release(dst, dest);
+        return -1;
+    }
+    chset_release(dst, dest);
+    uint64_t prev = OFFSET_NULL, chunks = 0, count = 0;
+    for (uint64_t off = h->chunk_head; off != OFFSET_NULL; )
+    {
+        const CHChunk *chunk = span(s, off, sizeof(*chunk));
+        if (!chunk || !chunk->count || chunk->count > CHSET_CHUNK || chunk->prev_offset != prev || ++chunks > s->count) return 1;
+        count += chunk->count;
+        prev = off;
+        off = chunk->next_offset;
+        for (unsigned i = 0; i < chunk->count; i++)
+        {
+            const CHEntry *e = chunk->e + i;
+            char score[32];
+            int len = snprintf(score, sizeof(score), "%" PRIu64, e->score);
+            RowArgs args = {.argv = {"CHSET", key->key}, .lens = {5, key->entry->key_len}, .n = 2};
+            append_arg(&args, score, len);
+            int rc = write_row(s, dst, &args, fields, h->nschema, e->row_offset, e->row_bytes, e->npairs);
+            if (rc) return rc;
+        }
+    }
+    return chunks != h->chunk_count || count != h->count || prev != h->chunk_tail;
+}
+
+static int copy_mlhset(Image *s, MRedisHandle *dst, const Candidate *key)
+{
+    const MLHHeader *h = span(s, key->entry->data_offset, sizeof(*h));
+    if (!h) return 1;
+    FsEnt fields[FS_MAX_FIELD];
+    if (read_schema(s, h->schema_offset, h->schema_bytes, h->nschema, fields)) return 1;
+    uint64_t dest;
+    if (mlhset_acquire(dst, key->key, key->entry->key_len, 1, &dest) != SHM_OK) return -1;
+    MLHHeader *out = OFF2PTR(dst, dest);
+    if (copy_schema(s, dst, h->schema_offset, h->schema_bytes, h->nschema,
+                    &out->schema_offset, &out->schema_bytes, &out->nschema))
+    {
+        mlhset_release(dst, dest);
+        return -1;
+    }
+    int setup = 0;
+    if (h->format_version != MLH_FORMAT_VERSION || h->nindex > MLH_MAX_INDEX || (h->count && !h->nindex)) setup = 1;
+    for (unsigned j = 0; !setup && j < h->nindex; j++)
+    {
+        const MLHIndex *ix = &h->index[j];
+        const char *name = span(s, ix->name_offset, ix->name_len);
+        if (!name || !ix->name_len)
+        {
+            setup = 1;
+            break;
+        }
+        for (unsigned k = 0; k < j; k++) if (h->index[k].name_len == ix->name_len &&
+            !memcmp(name, s->bytes + h->index[k].name_offset, ix->name_len)) setup = 1;
+        if (setup) break;
+        uint64_t off = heap_alloc(dst, ix->name_len);
+        if (off == OFFSET_NULL)
+        {
+            setup = -1;
+            break;
+        }
+        memcpy(OFF2PTR(dst, off), name, ix->name_len);
+        out->index[j].name_offset = off;
+        out->index[j].name_len = ix->name_len;
+        out->nindex++;
+    }
+    mlhset_release(dst, dest);
+    if (setup) return setup;
+    const uint64_t *array = array_span(s, h->rows_offset, h->count, h->capacity, sizeof(*array));
+    if (h->count && !array) return 1;
+    for (uint64_t i = 0; i < h->count; i++)
+    {
+        const MLHRow *e = span(s, array[i], sizeof(*e));
+        if (!e) return 1;
+        RowArgs args = {.argv = {"MLHSET", key->key}, .lens = {6, key->entry->key_len}, .n = 2};
+        const void *id = span(s, e->id_offset, e->id_len);
+        if (!id || e->score_offset[0] == OFFSET_NULL) return 1;
+        for (unsigned j = 0; j < h->nindex; j++)
+        {
+            if (e->score_offset[j] == OFFSET_NULL) continue;
+            const char *score = span(s, e->score_offset[j], e->score_len[j]);
+            if (!score || (!j && (e->id_len != e->score_len[j] || memcmp(id, score, e->id_len)))) return 1;
+            append_arg(&args, "INDEX", 5);
+            append_arg(&args, s->bytes + h->index[j].name_offset, h->index[j].name_len);
+            append_arg(&args, score, e->score_len[j]);
+        }
+        append_arg(&args, "FIELDS", 6);
+        int rc = write_row(s, dst, &args, fields, h->nschema, e->values_offset, e->values_bytes, e->npairs);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
 static int copy_body(Image *s, MRedisHandle *dst, Candidate *key)
 {
     const NameEntry *e = key->entry;
     if (e->type == ENTRY_HASH) return copy_hash(s, dst, key);
     if (e->type == ENTRY_CSET) return copy_cset(s, dst, key);
+    if (e->type == ENTRY_SET) return copy_set(s, dst, key);
+    if (e->type == ENTRY_ZSET) return copy_zset(s, dst, key);
+    if (e->type == ENTRY_BSET) return copy_bset(s, dst, key);
+    if (e->type == ENTRY_LSET) return copy_lset(s, dst, key);
+    if (e->type == ENTRY_BHSET) return copy_bhset(s, dst, key);
+    if (e->type == ENTRY_LHSET) return copy_lhset(s, dst, key);
+    if (e->type == ENTRY_CHSET) return copy_chset(s, dst, key);
+    if (e->type == ENTRY_MLHSET) return copy_mlhset(s, dst, key);
     if (e->type != ENTRY_KV) return 1;
     const KVNode *kv = span(s, e->data_offset, sizeof(*kv));
     const void *value = kv ? span(s, kv->val_offset, kv->val_len) : NULL;
@@ -278,23 +643,25 @@ static int64_t reconstruct(Image *s, MRedisHandle *dst, int *partial)
     return kept;
 }
 
-int64_t mredis_salvage(const char *source, MRedisHandle *dst, int *partial)
+typedef struct {
+    int fd;
+    Image image;
+    uint64_t size;
+} Snapshot;
+
+/* Direct lease-break notifications to this short-lived, signal-blocked reader.
+ * F_GETLEASE detects a break requested while the bytes were being copied. */
+static void *snapshot_read(void *arg)
 {
-    int fd = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return -1;
-    Image s = {0};
-    int64_t keys = -1;
+    Snapshot *snapshot = arg;
+    int fd = snapshot->fd;
     struct stat st;
-    /* Linux read lease excludes existing writable mappings and write opens.
-     * Copy before interpreting offsets, then release the lease immediately. */
-    struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
-    sigemptyset(&ignore.sa_mask);
-    if (sigaction(SIGIO,&ignore,&previous))
-    {
-        close(fd);
-        return -1;
-    }
-    if (fcntl(fd, F_SETLEASE, F_RDLCK) < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) goto done;
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGIO);
+    struct f_owner_ex owner = {.type = F_OWNER_TID, .pid = (pid_t)syscall(SYS_gettid)};
+    if (pthread_sigmask(SIG_BLOCK, &mask, NULL) || fcntl(fd, F_SETOWN_EX, &owner) < 0 ||
+        fcntl(fd, F_SETLEASE, F_RDLCK) < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return NULL;
     MRedisHeader header;
     ssize_t got;
     do
@@ -305,24 +672,50 @@ int64_t mredis_salvage(const char *source, MRedisHandle *dst, int *partial)
     uint64_t logical_size = header.mredis_size;
     if (logical_size < sizeof(header) || logical_size > SIZE_MAX || st.st_size < 0 ||
         logical_size > (uint64_t)st.st_size) goto done;
-    s.bytes = malloc((size_t)logical_size);
-    if (!s.bytes) goto done;
+    uint64_t ho = header.heap_header_offset;
+    uint64_t expected = ((sizeof(header) + 7u) & ~UINT64_C(7)) + (uint64_t)header.hash_table_size * sizeof(BucketEntry);
+    HeapHeader heap;
+    if (ho != expected || ho > logical_size || sizeof(heap) > logical_size - ho ||
+        pread(fd, &heap, sizeof(heap), (off_t)ho) != sizeof(heap)) goto done;
+    uint64_t start = (ho + sizeof(heap) + 7u) & ~UINT64_C(7);
+    uint64_t size = heap.heap_size;
+    if (heap_rebuild_pending(&heap)) size &= ~HEAP_REBUILD_PENDING;
+    if (heap.heap_start != start || start > logical_size || size > (uint64_t)st.st_size - start) goto done;
+    if (size > logical_size - start)
+    {
+        if (header.backend != MREDIS_BACKEND_FILE || (start + size) % (uint64_t)sysconf(_SC_PAGESIZE)) goto done;
+        logical_size = start + size;
+    }
+    snapshot->image.bytes = malloc((size_t)logical_size);
+    if (!snapshot->image.bytes) goto done;
     for (uint64_t pos = 0; pos < logical_size; )
     {
         size_t n = logical_size - pos > (1 << 20) ? (1 << 20) : (size_t)(logical_size - pos);
-        got = pread(fd, s.bytes + pos, n, (off_t)pos);
+        got = pread(fd, snapshot->image.bytes + pos, n, (off_t)pos);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) goto done;
         pos += got;
     }
     if (fcntl(fd,F_GETLEASE) != F_RDLCK || fcntl(fd,F_SETLEASE,F_UNLCK) < 0) goto done;
-    if (index_heap(&s, logical_size) || collect_names(&s)) goto done;
-    keys = reconstruct(&s,dst,partial);
+    snapshot->size = logical_size;
 done:
-    close(fd);
-    sigaction(SIGIO,&previous,NULL);
-    free(s.names);
-    free(s.blocks);
-    free(s.bytes);
+    return NULL;
+}
+
+int64_t mredis_salvage(const char *source, MRedisHandle *dst, int *partial)
+{
+    if (!source || !dst || !partial) return -1;
+    *partial = 0;
+    Snapshot snapshot = {.fd = open(source, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+    if (snapshot.fd < 0) return -1;
+    pthread_t reader;
+    if (!pthread_create(&reader, NULL, snapshot_read, &snapshot)) pthread_join(reader, NULL);
+    close(snapshot.fd);
+    Image *s = &snapshot.image;
+    int64_t keys = -1;
+    if (snapshot.size && !index_heap(s, snapshot.size) && !collect_names(s)) keys = reconstruct(s, dst, partial);
+    free(s->names);
+    free(s->blocks);
+    free(s->bytes);
     return keys;
 }

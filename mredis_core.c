@@ -670,6 +670,17 @@ static int heap_rebuild_locked(MRedisHandle *h)
     uint64_t header_bytes = (sizeof(*hh) + ALIGN_SIZE - 1) & ~(uint64_t)(ALIGN_SIZE - 1);
     uint64_t size = hh->heap_size;
     if (heap_rebuild_pending(hh)) size &= ~HEAP_REBUILD_PENDING;
+    uint64_t published = core_mredis_hdr(h)->mredis_size;
+    if (h->backend == MREDIS_BACKEND_FILE && hh->heap_start <= published &&
+        size > published - hh->heap_start)
+    {
+        struct stat st;
+        if (size > UINT64_MAX - hh->heap_start) return SHM_ERR_CORRUPT;
+        uint64_t target = hh->heap_start + size;
+        if (target % page_size() || fstat(h->fd, &st) || st.st_size < 0 ||
+            target > (uint64_t)st.st_size || va_extend_map(h, target) != SHM_OK) return SHM_ERR_CORRUPT;
+        mapped = h->size;
+    }
     if (base > mapped || header_bytes > mapped - base || hh->heap_start != base + header_bytes ||
         size < BLK_OVERHEAD + HEAP_MIN_BLOCK || size > mapped - hh->heap_start || hh->used_bytes > size) return SHM_ERR_CORRUPT;
     uint64_t end = hh->heap_start + size;
@@ -684,6 +695,7 @@ static int heap_rebuild_locked(MRedisHandle *h)
         if (!blk_hdr_valid(header) || size < HEAP_MIN_BLOCK || size % ALIGN_SIZE || size > end - off - BLK_OVERHEAD) return SHM_ERR_CORRUPT;
         if (blk_hdr_used(header))
         {
+            if (off >= published || BLK_FULL_SIZE(size) > published - off) return SHM_ERR_CORRUPT;
             BlockFooter footer = *BLK_FTR_PTR(h, off, size);
             if (!blk_ftr_valid(footer) || blk_ftr_size(footer) != size) return SHM_ERR_CORRUPT;
             used += BLK_FULL_SIZE(size);
@@ -708,6 +720,7 @@ static int heap_rebuild_locked(MRedisHandle *h)
         off += BLK_FULL_SIZE(size);
     }
     hh->used_bytes = used;
+    if (end > published) atomic_store_explicit(&core_mredis_hdr(h)->mredis_size, end, memory_order_release);
     return SHM_OK;
 }
 int mredis_recover_and_audit(MRedisHandle *h, int mutex_rc)
@@ -1445,6 +1458,7 @@ static int mredis_grow_locked(MRedisHandle *h, uint64_t new_size)
         if (add_bytes >= BLK_OVERHEAD + HEAP_MIN_BLOCK && heap_extend_locked(h, add_bytes) != SHM_OK) return mredis_lock_failure();
     }
 
+    HEAP_FAULT("grow_before_publish");
     /* 3) 로컬 페이지 반영 후, 공유 헤더에 크기 publish
 	 *    (이 시점부터 타 프로세스 resync 가 새 구간을 신뢰할 수 있음) */
     msync(h->base, h->size, MS_ASYNC);
